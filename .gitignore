@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+*.zip
+# local state and caches (re-created on demand)
+data/history/
+data/portfolio/
+data/*.sqlite*
+data/monitor_history.csv
+data/monitor_state.json
+logs/

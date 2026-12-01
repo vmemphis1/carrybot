@@ -1,0 +1,115 @@
+[
+  {
+    "recorded_utc": "2026-11-27T05:06:28+00:00",
+    "window": "2024-02-06 00:01:00 UTC -> 2026-10-31 23:59:00 UTC",
+    "params_hash": "03e246423d59a20d",
+    "config_hash": "ad36a1de7c024044",
+    "excess_vs_cash_aud": -3979.451277984666,
+    "net_pnl_aud_unwound": -1140.5082580565795
+  },
+  {
+    "recorded_utc": "2026-11-27T05:09:00+00:00",
+    "window": "2024-02-06 00:01:00 UTC -> 2026-10-31 23:59:00 UTC",
+    "params_hash": "03e246423d59a20d",
+    "config_hash": "568aaecc20d59211",
+    "excess_vs_cash_aud": -3979.451277984666,
+    "net_pnl_aud_unwound": -1140.5082580565795
+  },
+  {
+    "recorded_utc": "2026-11-27T09:42:59+00:00",
+    "symbol": "BTCUSDT",
+    "module": "carry",
+    "window": "2024-02-06 00:01:00 UTC -> 2026-10-31 23:59:00 UTC",
+    "params_hash": "3de77d980ef95d04",
+    "config_hash": "21ee428fa348546a",
+    "excess_vs_cash_aud": -3316.109441770866,
+    "net_pnl_aud_unwound": -477.1664218427795,
+    "excess_vs_hist_cash_aud": -2867.4490686761433,
+    "excess_vs_hist_cash_ex_fx_aud": -1171.8263262476776
+  },
+  {
+    "recorded_utc": "2026-11-27T09:43:46+00:00",
+    "symbol": "BTCUSDT",
+    "module": "basis",
+    "window": "2024-02-06 00:01:00 UTC -> 2026-10-31 23:59:00 UTC",
+    "params_hash": "b0bad6e1a1b25fa2",
+    "config_hash": "cfc37172d8c2c3b1",
+    "excess_vs_cash_aud": -846.297730018548,
+    "net_pnl_aud_unwound": 1992.6452899095384,
+    "excess_vs_hist_cash_aud": -397.63735692382534,
+    "excess_vs_hist_cash_ex_fx_aud": 30.159024342394787
+  },
+  {
+    "recorded_utc": "2026-11-27T09:44:41+00:00",
+    "symbol": "ETHUSDT",
+    "module": "carry",
+    "window": "2024-02-06 00:01:00 UTC -> 2026-10-31 23:59:00 UTC",
+    "params_hash": "6d3d0d39860e4ddc",
+    "config_hash": "f60b93cf5bde77d1",
+    "excess_vs_cash_aud": -3383.5937734471113,
+    "net_pnl_aud_unwound": -544.6507535190249,
+    "excess_vs_hist_cash_aud": -2934.9334003523886,
+    "excess_vs_hist_cash_ex_fx_aud": -1245.0120404454015
+  },
+  {
+    "recorded_utc": "2026-11-27T09:45:27+00:00",
+    "symbol": "ETHUSDT",
+    "module": "basis",
+    "window": "2024-02-06 00:01:00 UTC -> 2026-10-31 23:59:00 UTC",
+    "params_hash": "89e99285eaea2800",
+    "config_hash": "f3435eb172f1328a",
+    "excess_vs_cash_aud": -280.1275011419889,
+    "net_pnl_aud_unwound": 2558.8155187860975,
+    "excess_vs_hist_cash_aud": 168.53287195273379,
+    "excess_vs_hist_cash_ex_fx_aud": 134.87960770405653
+  },
+  {
+    "recorded_utc": "2026-11-27T09:46:03+00:00",
+    "symbol": "SOLUSDT",
+    "module": "carry",
+    "window": "2024-05-15 16:01:00 UTC -> 2026-10-31 23:59:00 UTC",
+    "params_hash": "a921380fa30fafa9",
+    "config_hash": "30bacb05e8dab345",
+    "excess_vs_cash_aud": -3643.9454423108537,
+    "net_pnl_aud_unwound": -1105.453355872527,
+    "excess_vs_hist_cash_aud": -3231.371318830551,
+    "excess_vs_hist_cash_ex_fx_aud": -2004.8848907047277
+  },
+  {
+    "recorded_utc": "2026-11-28T01:56:04+00:00",
+    "symbol": "ETF-PORTFOLIO",
+    "module": "portfolio",
+    "window": "2010-06 -> 2026-10",
+    "params_hash": "20419e1fd5a456a8",
+    "config_hash": "20419e1fd5a456a8",
+    "excess_vs_cash_aud": 13978.491056282393,
+    "net_pnl_aud_unwound": 24858.671611672748,
+    "excess_vs_hist_cash_aud": null,
+    "excess_vs_hist_cash_ex_fx_aud": null
+  },
+  {
+    "recorded_utc": "2026-11-28T01:58:36+00:00",
+    "symbol": "ETF-PORTFOLIO",
+    "module": "portfolio",
+    "window": "2010-06 -> 2026-10",
+    "params_hash": "20419e1fd5a456a8",
+    "config_hash": "20419e1fd5a456a8",
+    "excess_vs_cash_aud": 13344.519578048334,
+    "net_pnl_aud_unwound": 24224.700133438688,
+    "excess_vs_hist_cash_aud": null,
+    "excess_vs_hist_cash_ex_fx_aud": null
+  },
+  {
+    "recorded_utc": "2026-11-28T02:13:22+00:00",
+    "symbol": "ETF-PORTFOLIO",
+    "module": "portfolio",
+    "window": "2010-06 -> 2026-10",
+    "params_hash": "b5723af7ac4dbdc4",
+    "config_hash": "b5723af7ac4dbdc4",
+    "excess_vs_cash_aud": 29112.1137160036,
+    "net_pnl_aud_unwound": 39992.294271393956,
+    "excess_vs_hist_cash_aud": null,
+    "excess_vs_hist_cash_ex_fx_aud": null,
+    "label": "70% shares, trend filter: equities; tolerance 40%, selection limit 30%, shares 20-100%"
+  }
+]

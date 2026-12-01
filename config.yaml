@@ -1,0 +1,720 @@
+# =============================================================================
+# carrybot: delta-neutral BTC funding-rate carry, PAPER TRADING (simulation only)
+#
+# This is the ONE file that holds every tunable parameter. The code has no
+# defaults of its own: a missing or unknown key stops the bot at start-up.
+#
+# Unit conventions used in key names:
+#   *_pct  = percent        (0.10 means 0.10 %)
+#   *_bps  = basis points   (1.0 means 0.01 %)
+#   *_ms, *_s, *_minutes, *_hours, *_days = time units
+#   *_aud, *_usdt, *_btc = amounts in that currency
+# Funding rates are quoted like the exchange shows them: percent per funding
+# interval (0.0100 % per 8 h is the usual Binance BTCUSDT baseline).
+# =============================================================================
+
+programme:
+  # AUD you would move onto the exchange. Converted to USDT once at programme
+  # start at the live AUD/USDT rate, paying the on-ramp costs in `fx`.
+  starting_capital_aud: 20000
+  # SQLite file holding all state, fills, predictions and logs. A restart
+  # resumes the same simulated position from this file.
+  db_path: data/carrybot.sqlite
+  # Directory for structured JSON-lines logs (fills, events, decisions).
+  log_dir: logs
+  # Console log verbosity: DEBUG, INFO, WARNING or ERROR.
+  console_log_level: INFO
+  # Where idle capital sits while flat: "usdt" (converted once at programme
+  # start, as the live bot does) or "aud" (BACKTEST ONLY for now: stay in AUD
+  # earning the cash rate while flat, convert AUD->USDT per entry and back per
+  # exit, paying the `fx` conversion costs every time).
+  idle_capital: usdt
+  # "aud" mode: minutes for converted USDT to reach the exchange before the
+  # entry can be placed (network confirmation + exchange crediting).
+  idle_aud_transfer_delay_minutes: 60
+
+exchange:
+  # Market-data adapter. Implemented: "binance". See README to add Bybit/OKX.
+  adapter: binance
+  binance:
+    # Spot pair for the long leg.
+    spot_symbol: BTCUSDT
+    # USDⓈ-M perpetual for the short leg.
+    perp_symbol: BTCUSDT
+    # Public spot REST base. Market-data-only mirror: https://data-api.binance.vision
+    spot_rest_base: https://api.binance.com
+    # Public USDⓈ-M futures REST base.
+    perp_rest_base: https://fapi.binance.com
+    # Public spot WebSocket base. Market-data-only mirror: wss://data-stream.binance.vision
+    spot_ws_base: wss://stream.binance.com:9443
+    # Futures WebSocket base for order-book depth. Since 2026-04 Binance routes
+    # USDⓈ-M streams by path: depth/bookTicker -> /public, markPrice -> /market.
+    perp_depth_ws_base: wss://fstream.binance.com/public
+    # Futures WebSocket base for the mark-price stream (carries the predicted
+    # funding rate and next funding time).
+    perp_mark_ws_base: wss://fstream.binance.com/market
+    # Spot diff-depth stream speed in ms (Binance offers 100 or 1000).
+    spot_depth_speed_ms: 100
+    # Futures diff-depth stream speed in ms (Binance offers 100, 250 or 500).
+    perp_depth_speed_ms: 100
+    # Mark-price stream speed in seconds: 1 (@markPrice@1s) or 3 (@markPrice).
+    mark_price_speed_s: 1
+    # Levels requested in the REST depth snapshot used to (re)sync the spot book.
+    spot_snapshot_limit: 1000
+    # Levels requested in the REST depth snapshot used to (re)sync the perp book.
+    perp_snapshot_limit: 1000
+    # Which exchange clock drives funding-time logic: "perp" (recommended) or "spot".
+    server_time_source: perp
+  # Instrument rules used ONLY if public exchangeInfo cannot be fetched at
+  # start-up. Live values are fetched, used and logged when available.
+  fallback_instrument:
+    # Spot quantity step in base-asset units (LOT_SIZE stepSize).
+    spot_qty_step: 0.00001
+    # Spot minimum order notional.
+    spot_min_notional_usdt: 5
+    # Perp quantity step in base-asset units (LOT_SIZE stepSize).
+    perp_qty_step: 0.001
+    # Perp minimum order notional.
+    perp_min_notional_usdt: 100
+    # Funding interval if it cannot be inferred from the exchange (BTCUSDT: 8 h).
+    funding_interval_hours: 8
+
+feeds:
+  # "websocket" (normal) or "rest_poll" (degraded fallback that polls REST
+  # snapshots; coarser timing and fewer levels, use only if WebSockets fail).
+  mode: websocket
+  # rest_poll mode only: polling period per feed.
+  rest_poll_interval_ms: 1000
+  # rest_poll mode only: depth levels per polled snapshot.
+  rest_poll_depth_limit: 100
+  # STALE-DATA GUARD: if any market feed (spot book, perp book, mark price) is
+  # older than this, the bot makes no decisions at all and logs why.
+  max_staleness_s: 5
+  # Minimum seconds between repeated "stale data" log lines.
+  stale_log_every_s: 30
+  # First reconnect delay after a WebSocket/REST failure.
+  reconnect_initial_backoff_s: 1
+  # Cap on the reconnect delay.
+  reconnect_max_backoff_s: 60
+  # Each failed attempt multiplies the delay by this.
+  reconnect_backoff_multiplier: 2.0
+  # Random +/- jitter applied to each delay, in percent.
+  reconnect_jitter_pct: 20
+  # Proactively reconnect before Binance's 24 h connection lifetime.
+  ws_max_connection_age_hours: 23
+  # Timeout for opening a WebSocket connection.
+  ws_open_timeout_s: 10
+  # A socket silent for this long is treated as dead and reconnected.
+  ws_idle_timeout_s: 15
+  # Max diff events buffered while waiting for a REST snapshot during (re)sync.
+  sync_buffer_max_events: 5000
+  # Timeout for each public REST request.
+  rest_timeout_s: 10
+  # Treat a crossed local book (best bid >= best ask) as corrupt and resync.
+  resync_on_crossed_book: true
+
+clock:
+  # Poll exchange server time this often to measure the local clock offset.
+  server_time_poll_interval_s: 60
+  # Log a warning when |local clock - exchange clock| exceeds this.
+  max_clock_drift_warn_ms: 500
+  # Block decisions when the measured offset exceeds this (funding-time logic
+  # would be unreliable).
+  max_clock_drift_block_ms: 3000
+  # Recent server-time samples kept; the one with the lowest round-trip time
+  # sets the offset (least affected by asymmetric network delay).
+  offset_samples_kept: 10
+
+fx:
+  # Live AUD-per-USDT sources (public tickers, no keys). The median mid of the
+  # providers that respond is used. Options: btcmarkets, independentreserve, kraken.
+  providers: [btcmarkets, independentreserve, kraken]
+  # Minimum number of providers that must respond for a valid quote.
+  min_providers: 1
+  # Discard a provider whose mid is further than this from the median.
+  max_divergence_pct: 1.0
+  # How often to poll the FX providers.
+  poll_interval_s: 15
+  # FX feeds only AUD reporting and the AUD drawdown switch, so it has its own
+  # (looser) staleness limit. If exceeded, AUD figures are flagged stale and
+  # no new entries are made.
+  max_staleness_s: 180
+  # Trading fee on your AU on/off-ramp for AUD<->USDT. VERIFY with your exchange.
+  conversion_fee_pct: 0.20
+  # Extra spread on top of the live quoted half-spread (worse venue, OTC desk).
+  extra_spread_pct: 0.0
+  # Network/withdrawal fee to move USDT from the AU exchange to the trading
+  # exchange at programme start. VERIFY for the network you would use.
+  onramp_transfer_fee_usdt: 1.0
+  # Same, to move USDT back at programme exit.
+  offramp_transfer_fee_usdt: 1.0
+
+fees:
+  # >>> VERIFY these against the exchange's CURRENT fee schedule for YOUR tier.
+  # Defaults are Binance VIP 0 without BNB discount
+  # (spot 0.1000 % maker / 0.1000 % taker, USDⓈ-M 0.0200 % maker / 0.0500 % taker).
+  # Spot maker fee.
+  spot_maker_fee_pct: 0.1000
+  # Spot taker fee.
+  spot_taker_fee_pct: 0.1000
+  # Perp maker fee.
+  perp_maker_fee_pct: 0.0200
+  # Perp taker fee.
+  perp_taker_fee_pct: 0.0500
+  # Fee tier applied to simulated market orders: "taker" (realistic) or "maker"
+  # (optimistic what-if: still assumes instant fills; use only for fee sensitivity).
+  fill_liquidity: taker
+  # Binance deducts the spot BUY commission from the BTC received (unless you
+  # pay fees in BNB). The bot grosses up spot buys so the hedge stays matched.
+  spot_buy_fee_in_base_asset: true
+
+execution:
+  # Each simulated market order fills against the book snapshot this long
+  # AFTER the decision (order round-trip latency), not at the decision instant.
+  latency_ms: 250
+  # "sequential": the second leg is sent after the first leg's fill arrives.
+  # "concurrent": both are sent together but still match at slightly different
+  # times (see leg_gap_ms).
+  leg_mode: sequential
+  # Which leg is executed first when opening ("spot" or "perp").
+  entry_first_leg: spot
+  # Which leg is executed first when closing ("spot" or "perp").
+  exit_first_leg: perp
+  # Gap between the two legs' fills. Sequential: processing time between the
+  # first fill arriving and the second order being sent (the second order then
+  # also pays latency_ms). Concurrent: skew between the venues' matching.
+  leg_gap_ms: 50
+  # If the visible book is too thin for the order, the remainder fills at the
+  # worst visible price plus this penalty (and the fill is flagged).
+  thin_book_penalty_bps: 25
+  # Book levels per side stored with every fill (audit trail of the snapshot).
+  snapshot_levels_stored: 50
+  # How the futures leg of entries/exits is executed: "taker" (market orders,
+  # as live) or "maker_hedge" (BACKTEST ONLY for now: post a limit order at the
+  # touch for the futures leg, fill it only when later 1m bars trade THROUGH the
+  # price, then hedge the spot leg immediately as taker; unfilled orders are
+  # cancelled and crossed as taker after the timeout).
+  perp_order_type: taker
+  # maker_hedge: minutes a resting order may wait before crossing as taker.
+  # Must be below strategy.decision_lead_s so entries complete before funding.
+  maker_timeout_minutes: 4
+  # maker_hedge: a bar must trade this far beyond the limit price to count as a
+  # fill (queue-position allowance; touching the price is not enough).
+  maker_trade_through_bps: 0.5
+
+position:
+  # Perp leverage on the futures account. 1x: futures collateral equals the
+  # short's notional.
+  leverage: 1.0
+  # Upper bound accepted for `leverage` (the project brief caps it at 2x).
+  max_leverage: 2.0
+  # Percent of programme USDT kept back in the spot wallet for margin top-ups.
+  cash_reserve_pct: 10
+  # Optional cap on position notional in USDT; null sizes from capital alone.
+  max_notional_usdt: null
+
+margin:
+  # Can spot BTC count as perp collateral (Binance Multi-Assets / Portfolio
+  # Margin)? Default no: the futures account holds USDT only.
+  spot_as_collateral: false
+  # Share of spot BTC value counted as collateral if spot_as_collateral. VERIFY.
+  spot_collateral_value_pct: 95
+  # Maintenance-margin tiers for the perp: notional floor (USDT) and maintenance
+  # margin rate (%). Binance publishes these on its Leverage & Margin page (the
+  # API endpoint for them needs a key, so the bot never calls it). VERIFY.
+  # Maintenance amounts are derived from these tiers automatically.
+  maintenance_tiers:
+    - {floor_usdt: 0, mmr_pct: 0.40}
+    - {floor_usdt: 300000, mmr_pct: 0.50}
+    - {floor_usdt: 800000, mmr_pct: 0.65}
+    - {floor_usdt: 3000000, mmr_pct: 1.00}
+    - {floor_usdt: 12000000, mmr_pct: 2.00}
+  # Margin ratio = maintenance margin / margin balance (Binance definition;
+  # 100 % = liquidation). Log an alert at or above this.
+  alert_margin_ratio_pct: 30
+  # At or above this, simulate a forced top-up from the spot reserve (or a
+  # forced deleverage of both legs if the reserve is empty).
+  topup_margin_ratio_pct: 50
+  # A forced top-up/deleverage brings the margin ratio back down to this.
+  topup_target_margin_ratio_pct: 20
+  # Also force a top-up if the mark price is within this percent of the
+  # liquidation price (a more intuitive early warning at 1x).
+  min_liquidation_distance_pct: 20
+  # A top-up restores at least this distance to liquidation (above the trigger,
+  # so a steady rally does not cause a drip-feed of tiny top-ups).
+  topup_target_liquidation_distance_pct: 35
+  # Fee for an internal spot->futures transfer (Binance internal: free).
+  transfer_fee_usdt: 0
+  # Liquidation clearance fee charged if a liquidation is simulated. VERIFY.
+  liquidation_fee_pct: 1.25
+
+strategy:
+  # Number of most recent SETTLED funding rates in the trailing average
+  # (21 = 7 days of 8-hourly funding).
+  trailing_settled_n: 21
+  # expected_rate = min(predicted, trailing average) x haircut. The haircut is
+  # applied only when that minimum is positive (shrinking a negative rate
+  # would flatter it).
+  haircut: 0.7
+  # Expected holding period over which funding must repay round-trip costs.
+  holding_period_days: 21
+  # ENTER only if expected funding over the holding period exceeds full
+  # round-trip costs (entry + exit, both legs, fees + slippage) x this.
+  entry_safety_margin: 1.5
+  # Decisions are taken this long before each funding timestamp, when the
+  # predicted rate for that interval is nearly final.
+  decision_lead_s: 300
+  # EXIT if the predicted funding rate is negative at this many consecutive
+  # decision points.
+  exit_negative_predicted_k: 3
+  # EXIT if expected forward carry over this window no longer covers
+  # exit costs x (1 + exit_buffer_pct/100). Keep it >= the holding period so
+  # the exit bar sits well below the entry bar (hysteresis, no churn).
+  exit_lookahead_days: 21
+  # Buffer on exit costs for the forward-carry exit test.
+  exit_buffer_pct: 50
+  # Rate used in the forward-carry exit test: "trailing" (trailing average x
+  # haircut: smooth, so the K-rule handles negative prints) or "conservative"
+  # (min(predicted, trailing) x haircut, the entry estimator; reacts faster,
+  # churns more).
+  exit_rate_estimator: trailing
+  # Hysteresis: minimum funding intervals held before a carry-based exit is
+  # allowed (kill switches and the negative-K rule still apply immediately).
+  min_hold_intervals: 3
+  # Hysteresis: funding intervals to wait after an exit before re-entering.
+  reentry_cooldown_intervals: 3
+  # If a carry-based exit is decided while the predicted rate is positive,
+  # collect that funding first and exit just after the funding timestamp.
+  defer_positive_funding_exits: true
+  # Seconds after the funding timestamp at which a deferred exit executes.
+  post_funding_exit_delay_s: 30
+  # Extra reserve for leg risk added to round-trip cost estimates (bps of
+  # notional per two-leg trade).
+  leg_risk_reserve_bps: 1.0
+  # Multiplier on the current-book exit-cost estimate (exits may happen in
+  # worse liquidity than now).
+  exit_cost_multiplier: 1.0
+
+rebalance:
+  # Rebalance the hedge when |net delta| exceeds this percent of notional.
+  threshold_pct: 2.0
+  # Residual delta to rebalance back to, percent of notional (0 = flat).
+  target_pct: 0.0
+  # How often to check net delta.
+  check_interval_s: 10
+  # Leg that absorbs rebalances: "perp" (cheaper fees) or "spot".
+  leg: perp
+
+funding:
+  # Wait this long after a funding timestamp before fetching the SETTLED rate.
+  settlement_fetch_delay_s: 30
+  # Retry interval while the settled rate has not been published yet.
+  settlement_retry_s: 30
+  # Alert if a settled rate is still missing after this long (it is retried
+  # later; predicted funding is never booked as realised).
+  settlement_alert_after_minutes: 120
+  # Settled rates loaded at start-up for trailing averages and reports.
+  history_load_n: 200
+
+kill_switch:
+  # Halt and flatten if AUD drawdown from peak exceeds this.
+  max_drawdown_aud: 1000
+  # Drawdown measure: "strategy" = strategy P&L converted to AUD at the live
+  # rate (excludes FX moves on the idle USDT capital, which exiting cannot fix);
+  # "total" = total AUD equity including FX translation.
+  drawdown_basis: strategy
+  # Halt and flatten at or above this margin ratio.
+  max_margin_ratio_pct: 70
+  # Halt and flatten if |perp mid - spot mid| / spot mid exceeds this...
+  max_abs_basis_pct: 1.5
+  # ...continuously for this long. Chosen on IN-SAMPLE data (2020-01..2024-02):
+  # 57 one-minute excursions beyond 1.5% but only 12 lasting >= 5 minutes;
+  # short spikes during liquidation cascades revert.
+  basis_sustain_s: 300
+  # Halt and flatten if market data has been stale this long while in a
+  # position (the exit executes at the first fresh data). IN-SAMPLE: every
+  # data gap was >= 60 min (exchange maintenance), so 10-60 min catch the same
+  # events; 60 min ignores transient feed blips, and at <= 2x leverage the
+  # liquidation price is 49-98% away. Scheduled maintenance WILL trip it.
+  max_stale_minutes: 60
+  # Halt and flatten if the predicted funding rate (percent per interval) is
+  # at or below this...
+  funding_strong_negative_pct: -0.03
+  # ...continuously for this long. IN-SAMPLE: a 1-minute dip below -0.03%
+  # settled <= -0.03% only 8.5% of the time (early-interval noise: the
+  # premium average has few samples); sustained 30 min: 33% (82% negative).
+  funding_negative_sustain_s: 1800
+
+benchmark:
+  # Risk-free AUD rate (annual %) your capital could earn instead. The RBA cash
+  # rate was raised to 4.85 % on 3 Nov 2026. Set this to what you can actually
+  # get (at-call savings or term deposit). Excess return is reported over it.
+  risk_free_rate_aud_pct: 4.85
+  # Backtest only: historical RBA cash-rate target (date it took effect,
+  # annual %), so the past is compared with the cash rate of the day. Reported
+  # next to the constant rate above. VERIFY at rba.gov.au (2026 dates approximate).
+  backtest_cash_rate_history:
+    - {from: "2019-10-02", rate_pct: 0.75}
+    - {from: "2020-03-04", rate_pct: 0.50}
+    - {from: "2020-03-20", rate_pct: 0.25}
+    - {from: "2020-11-04", rate_pct: 0.10}
+    - {from: "2022-05-04", rate_pct: 0.35}
+    - {from: "2022-06-08", rate_pct: 0.85}
+    - {from: "2022-07-06", rate_pct: 1.35}
+    - {from: "2022-08-03", rate_pct: 1.85}
+    - {from: "2022-09-07", rate_pct: 2.35}
+    - {from: "2022-10-05", rate_pct: 2.60}
+    - {from: "2022-11-02", rate_pct: 2.85}
+    - {from: "2022-12-07", rate_pct: 3.10}
+    - {from: "2023-02-08", rate_pct: 3.35}
+    - {from: "2023-03-08", rate_pct: 3.60}
+    - {from: "2023-05-03", rate_pct: 3.85}
+    - {from: "2023-06-07", rate_pct: 4.10}
+    - {from: "2023-11-08", rate_pct: 4.35}
+    - {from: "2025-02-19", rate_pct: 4.10}
+    - {from: "2025-05-21", rate_pct: 3.85}
+    - {from: "2025-08-13", rate_pct: 3.60}
+    - {from: "2026-02-04", rate_pct: 3.85}
+    - {from: "2026-04-01", rate_pct: 4.10}
+    - {from: "2026-05-06", rate_pct: 4.35}
+    - {from: "2026-09-30", rate_pct: 4.60}
+    - {from: "2026-11-04", rate_pct: 4.85}
+
+reliability:
+  # Calibration buckets for interval-level predicted net carry, bps of notional.
+  interval_bucket_edges_bps: [-5, -1, 0, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5]
+  # Calibration buckets for horizon-level predicted net carry, bps of notional
+  # over the holding period.
+  horizon_bucket_edges_bps: [-60, -30, -10, 0, 10, 20, 40, 80, 160]
+  # Number of bins in prediction-error histograms.
+  error_histogram_bins: 20
+  # Notional used for hypothetical predictions while flat; null = the target
+  # position notional the bot would trade.
+  reference_notional_usdt: null
+
+reports:
+  # Output directory for daily HTML/markdown reports.
+  dir: reports
+  # Timezone used for the daily report schedule and local timestamps.
+  timezone: Australia/Sydney
+  # Local hour (0-23) at which the running bot writes the daily report.
+  daily_report_hour: 8
+  # Equity-curve sampling interval for the live bot.
+  equity_sample_interval_s: 60
+  # How often the running bot writes the snapshot read by `carrybot status`.
+  status_write_interval_s: 5
+  # Print the status view to the console this often while running (0 = never).
+  console_status_interval_s: 300
+
+engine:
+  # Main loop tick.
+  tick_interval_ms: 500
+  # Seconds to wait at start-up for every feed to become fresh before trading
+  # logic starts (the bot keeps waiting and logging after this).
+  startup_wait_s: 60
+
+backtest:
+  # Public bulk archive (no key): monthly zips of klines, mark-price and
+  # premium-index klines, and settled funding rates.
+  data_base_url: https://data.binance.vision
+  # Where downloaded archives are cached (as compact .npz files).
+  cache_dir: data/history
+  # First month included ("YYYY-MM").
+  start_month: "2020-01"
+  # Last month included ("YYYY-MM"), or null for the latest month whose funding
+  # file is published.
+  end_month: null
+  # Fraction of funding intervals used for choosing parameters (in-sample).
+  # Everything after it is held out and only reported.
+  in_sample_fraction: 0.60
+  # No historical order books exist, so fills use a conservative synthetic
+  # book: price = reference -/+ (assumed half-spread + extra slippage).
+  # Assumed spot half-spread.
+  assumed_half_spread_bps_spot: 0.5
+  # Assumed perp half-spread.
+  assumed_half_spread_bps_perp: 0.5
+  # Extra slippage on every simulated fill, on top of the half-spread.
+  extra_slippage_bps: 2.0
+  # Leg risk cannot be resolved on 1m bars: this adverse move is charged on
+  # the second leg of every two-leg trade.
+  leg_risk_bps: 1.0
+  # How the predicted rate at decision time is reconstructed:
+  # "premium_index" (Binance funding formula on 1m premium-index klines) or
+  # "previous_settled" (last settled rate).
+  predicted_rate_source: premium_index
+  # Binance funding-formula constants for the reconstruction. VERIFY on
+  # Binance's funding-rate rules page: interest rate per 8 h interval...
+  interest_rate_per_8h_pct: 0.01
+  # ...premium clamp in F = P + clamp(I - P, -c, +c)...
+  premium_clamp_pct: 0.05
+  # ...and the funding cap/floor (+/-) for BTCUSDT.
+  funding_cap_pct: 0.30
+  # Historical AUD/USDT: "btcmarkets" (daily closes; dates before its history
+  # use the earliest available close, flagged in the report) or "constant".
+  fx_history_source: btcmarkets
+  # Rate used when fx_history_source is "constant" (AUD per USDT).
+  fx_constant_aud_per_usdt: 1.50
+  # Historical FX has daily closes only (no bid/ask): assumed half-spread for
+  # the programme's AUD<->USDT conversions in the backtest.
+  fx_assumed_half_spread_pct: 0.10
+  # After a kill switch in the backtest, stay flat this many funding intervals
+  # (stands in for the manual reset a human would do live). Missing minute
+  # bars count as stale data under kill_switch.max_stale_minutes, as live.
+  kill_cooldown_intervals: 9
+  # Equity-curve sampling interval in the backtest.
+  equity_sample_minutes: 60
+  # Every out-of-sample evaluation is appended here with the parameter hash,
+  # so repeated peeking at the hold-out is visible.
+  holdout_ledger_path: data/holdout_ledger.json
+  # Grid for `carrybot backtest --sweep`, evaluated IN-SAMPLE ONLY.
+  sweep:
+    # Candidate haircuts.
+    haircut: [0.5, 0.7, 0.9]
+    # Candidate entry safety margins.
+    entry_safety_margin: [1.0, 1.5, 2.0]
+    # Candidate K values for the negative-prediction exit rule.
+    exit_negative_predicted_k: [2, 3, 5]
+
+basis:
+  # IDEA 1 (separate module, `carrybot study --modules basis`): cash-and-carry on
+  # USDⓈ-M quarterly futures. Buy spot, short a dated future, hold to delivery:
+  # the basis (future - spot) is the return, known at entry. No funding involved.
+  # How often the module looks for an entry (hours; aligned to 00:00 UTC).
+  decision_interval_hours: 8
+  # Ignore contracts delivering sooner than this (too little carry for the costs).
+  min_days_to_expiry: 14
+  # Enter only if the locked-in annual yield ON CAPITAL, after all costs,
+  # exceeds the AUD cash rate of the day plus this margin (percent per year).
+  entry_margin_over_cash_pct: 1.0
+  # Delivery price = average of the index over this many minutes before
+  # delivery (Binance: the index sampled every second, 07:30-08:00 UTC). The
+  # backtest uses Binance spot 1-minute closes as the index proxy. The
+  # settlement fee is charged at the account's futures TAKER rate
+  # (fees.perp_taker_fee_pct), per Binance's contract rules. VERIFY both.
+  delivery_price_window_minutes: 30
+  # Assumed half-spread of the quarterly contract's book in the backtest (bps).
+  # Quarterlies trade far less than the perpetual, so this is wider than
+  # backtest.assumed_half_spread_bps_perp; backtest.extra_slippage_bps still
+  # applies on top. No historical quarterly order books are available.
+  assumed_half_spread_bps_future: 1.5
+  # Kill switch on the premium WIDENING above its entry level (percentage
+  # points, sustained for kill_switch.basis_sustain_s). Set far above any real
+  # quarterly premium on purpose: widening is a mark-to-market loss that
+  # converges back by delivery, and the margin rules (top-up, deleverage,
+  # liquidation buffer) are what protect the position. This only stops trading
+  # on an absurd price (bad data or a broken market). The perp's 1.5 % limit
+  # (kill_switch.max_abs_basis_pct) stopped sound trades out at a loss in the
+  # first in-sample pass, which is why the module has its own limit. The
+  # drawdown kill switch likewise measures the value locked in at delivery.
+  max_basis_widening_pct: 25.0
+  # Stale market data (e.g. exchange maintenance): true = flatten like the
+  # funding carry; false = pause (no entries while blind) and re-check margin
+  # as soon as data returns, keeping a position that only has to be held to
+  # delivery. Margin, widening and drawdown kills still flatten.
+  flatten_on_stale_data: false
+  # At delivery, roll straight into the best next contract (keeping the spot)
+  # if it clears the same hurdle, instead of selling spot and re-buying later.
+  roll_at_delivery: true
+
+profiles:
+  # Per-symbol overrides applied with `--profile NAME` (CLI) or by `study`.
+  # Steps, minimums, maintenance tiers and funding caps are VERIFY items: the
+  # exchangeInfo/leverage endpoints for futures are geo-blocked or need keys.
+  # BTC: the base configuration above. First month of usable history.
+  BTC: {backtest: {start_month: "2020-01"}}
+  # ETH: Binance ETHUSDT spot step 0.0001, USDⓈ-M step 0.001, perp min
+  # notional 20 USDT; first-tier maintenance 0.50 %; funding cap 0.375 %;
+  # quarterly-contract half-spread assumed wider than BTC's (2.0 bps).
+  ETH:
+    exchange:
+      binance: {spot_symbol: ETHUSDT, perp_symbol: ETHUSDT}
+      fallback_instrument: {spot_qty_step: 0.0001, spot_min_notional_usdt: 5, perp_qty_step: 0.001, perp_min_notional_usdt: 20}
+    margin:
+      maintenance_tiers: [{floor_usdt: 0, mmr_pct: 0.50}, {floor_usdt: 50000, mmr_pct: 0.65}, {floor_usdt: 600000, mmr_pct: 1.00}]
+    backtest: {start_month: "2020-01", funding_cap_pct: 0.375, assumed_half_spread_bps_spot: 0.5, assumed_half_spread_bps_perp: 0.5, extra_slippage_bps: 2.5}
+    basis: {assumed_half_spread_bps_future: 2.0}
+  # SOL: SOLUSDT spot step 0.001, USDⓈ-M step 1 SOL (whole coins), perp min
+  # notional 5 USDT; first-tier maintenance 1.00 %; funding cap 0.75 %; wider
+  # assumed spreads. History starts 2020-09; no USDⓈ-M quarterlies exist.
+  SOL:
+    exchange:
+      binance: {spot_symbol: SOLUSDT, perp_symbol: SOLUSDT}
+      fallback_instrument: {spot_qty_step: 0.001, spot_min_notional_usdt: 5, perp_qty_step: 1, perp_min_notional_usdt: 5}
+    margin:
+      maintenance_tiers: [{floor_usdt: 0, mmr_pct: 1.00}, {floor_usdt: 50000, mmr_pct: 1.50}, {floor_usdt: 250000, mmr_pct: 2.50}]
+    backtest: {start_month: "2020-10", funding_cap_pct: 0.75, assumed_half_spread_bps_spot: 1.0, assumed_half_spread_bps_perp: 1.0, extra_slippage_bps: 4.0}
+
+study:
+  # `carrybot study`: for each symbol and module, run every variant below on
+  # the IN-SAMPLE period, pick ONE by the pre-declared rule, then run that one
+  # variant out-of-sample once (recorded in the hold-out ledger).
+  # Symbols (profile names) to study.
+  symbols: [BTC, ETH, SOL]
+  # Modules: "carry" (perp funding carry, idea 2 levers) and "basis" (idea 1).
+  modules: [carry, basis]
+  # Profiles with USDⓈ-M quarterly futures (the basis module skips the rest).
+  basis_symbols: [BTC, ETH]
+  # Pre-declared selection metric (in-sample, higher is better):
+  # excess over cash at the RBA rate of the day, excluding the AUD/USDT move.
+  selection_metric: excess_vs_hist_cash_ex_fx_aud
+  # Variants with any simulated liquidation are never selected.
+  disqualify_liquidations: true
+  # Fee/execution scenarios (VERIFY against Binance's schedule: VIP 0 spot
+  # 0.10 %/0.10 %, USDⓈ-M 0.02 %/0.05 %; paying fees in BNB takes 25 % off spot
+  # and 10 % off USDⓈ-M, and needs a small BNB balance in each wallet).
+  fee_scenarios:
+    # Today's default: VIP 0, every order crosses the spread.
+    vip0_taker: {fees: {spot_taker_fee_pct: 0.1000, spot_maker_fee_pct: 0.1000, perp_taker_fee_pct: 0.0500, perp_maker_fee_pct: 0.0200, spot_buy_fee_in_base_asset: true}, execution: {perp_order_type: taker}}
+    # Fees paid in BNB (discounted), every order still crosses the spread.
+    bnb_taker: {fees: {spot_taker_fee_pct: 0.0750, spot_maker_fee_pct: 0.0750, perp_taker_fee_pct: 0.0450, perp_maker_fee_pct: 0.0180, spot_buy_fee_in_base_asset: false}, execution: {perp_order_type: taker}}
+    # BNB fees and the futures leg rests as a maker order (spot hedged as taker).
+    bnb_perp_maker: {fees: {spot_taker_fee_pct: 0.0750, spot_maker_fee_pct: 0.0750, perp_taker_fee_pct: 0.0450, perp_maker_fee_pct: 0.0180, spot_buy_fee_in_base_asset: false}, execution: {perp_order_type: maker_hedge}}
+  # Leverage levels to test (the brief caps leverage at 2x).
+  leverage: [1.0, 2.0]
+  # Idle-capital modes to test.
+  idle_capital: [usdt, aud]
+  # Parallel worker processes for the in-sample sweep.
+  workers: 4
+
+monitor:
+  # `carrybot monitor`: watch public funding (and quarterly premiums) and alert
+  # when the carry would beat AUD cash by a clear margin, sustained. Read-only:
+  # it never trades, not even on paper. Run it on your own machine.
+  # Symbols to watch (profile names from `profiles`).
+  symbols: [BTC, ETH, SOL]
+  # Also evaluate USDⓈ-M quarterly futures (idea 1) where Binance lists them.
+  include_quarterlies: true
+  # Minutes between polls (`carrybot monitor`); `--once` polls a single time.
+  poll_interval_minutes: 15
+  # Cost assumptions: a scenario name from study.fee_scenarios, or null for the
+  # fees/execution sections above (what `carrybot run` would pay).
+  fee_scenario: null
+  # Price in converting your AUD into USDT and back (spread + fee + transfer
+  # fees at the live quote). true if your money sits in AUD cash today; false
+  # if it already sits as USDT on the exchange.
+  include_aud_conversion: true
+  # Spread the round trip's costs (and AUD conversions) over this many days when
+  # turning them into a yield. null = strategy.holding_period_days, the entry
+  # rule's own horizon (assumes you exit after one holding period). A longer
+  # value assumes elevated funding lasts that long: more alerts, more optimism.
+  cost_amortisation_days: null
+  # Alert when the conservative yield ON CAPITAL, after amortised costs, beats
+  # the AUD cash rate (benchmark.risk_free_rate_aud_pct: keep it current) by at
+  # least this many percentage points a year. The premium you demand for
+  # holding money on an exchange: the study found no edge at all over cash in
+  # 2024-26, so anything smaller is not worth the exchange risk.
+  alert_margin_over_cash_pct: 3.0
+  # ...and has done so on every poll for at least this many hours (filters out
+  # one-interval spikes). A gap in polling longer than two poll intervals
+  # restarts the clock.
+  alert_sustain_hours: 24
+  # An active alert clears when the excess falls this many points below the
+  # alert margin (hysteresis: no flapping around the threshold).
+  clear_hysteresis_pct: 1.0
+  # Repeat an active alert every this many hours (0 = alert once).
+  reminder_hours: 24
+  # Order-book depth fetched per market for the cost estimate (Binance futures
+  # accepts 5, 10, 20, 50, 100, 500 or 1000).
+  depth_limit: 100
+  # `carrybot monitor --summary` covers this many days of history.
+  summary_days: 30
+  # One CSV row per symbol/module per poll (open it in a spreadsheet).
+  history_csv: data/monitor_history.csv
+  # Alert state, so a restart neither repeats nor forgets an alert.
+  state_path: data/monitor_state.json
+  # Every alert, reminder and clear, one line each.
+  alerts_log: logs/monitor_alerts.log
+  # Optional local command run on each alert with the message as its last
+  # argument, e.g. ["notify-send", "carrybot"] (Linux) or ["say"] (macOS).
+  # Run directly, not through a shell. [] = none.
+  alert_command: []
+
+portfolio:
+  # A separate research + paper-trading bot: a rules-based ASX ETF portfolio
+  # (Australian shares, global shares, Australian bonds, cash), checked
+  # monthly. It never places orders: `carrybot portfolio paper` keeps a paper
+  # ledger on live public prices and tells you what it would trade.
+  # The four sleeves: Yahoo Finance ticker, display name, management fee (MER,
+  # % a year; VERIFY on the issuer's site) and assumed bid-ask half-spread (%).
+  sleeves:
+    # Australian shares: Vanguard Australian Shares Index ETF (ASX 300).
+    aus: {ticker: VAS.AX, name: "Australian shares (VAS)", mer_pct: 0.07, half_spread_pct: 0.03}
+    # Global shares ex-Australia, unhedged: Vanguard MSCI Index International Shares ETF.
+    glob: {ticker: VGS.AX, name: "Global shares, unhedged (VGS)", mer_pct: 0.18, half_spread_pct: 0.05}
+    # Australian bonds: Vanguard Australian Fixed Interest Index ETF.
+    bond: {ticker: VAF.AX, name: "Australian bonds (VAF)", mer_pct: 0.20, half_spread_pct: 0.05}
+    # Cash: BetaShares Australian High Interest Cash ETF.
+    cash: {ticker: AAA.AX, name: "Cash (AAA)", mer_pct: 0.18, half_spread_pct: 0.01}
+  # Share of the equity allocation held in Australian shares (the rest global).
+  aus_share_of_equity_pct: 40
+  # The policy the paper trader runs: equity share (%) and trend filter
+  # ("none", "equities" or "all"). Chosen IN-SAMPLE by `carrybot portfolio
+  # backtest` on 2026-11-28 for a 40 % drawdown tolerance (70 % shares, trend
+  # filter on the share sleeves; it replaced 30 % shares chosen for 20 %);
+  # see README. Never change it because of out-of-sample results.
+  policy: {equity_pct: 70, trend_filter: equities}
+  # Trend filter: a filtered sleeve is held only while its total-return index
+  # ends the month at or above its average of this many month-ends; otherwise
+  # its weight sits in the cash sleeve until the next monthly check.
+  trend_sma_months: 10
+  # Rebalance to target when any sleeve drifts more than this many percentage
+  # points from its target, or when a trend signal changes (checked monthly).
+  rebalance_band_pct: 5
+  # Skip individual trades smaller than this (brokerage would dominate).
+  min_trade_aud: 500
+  # Brokerage per trade in AUD (VERIFY with your broker).
+  brokerage_aud: 5.0
+  # Extra adverse price move on every fill (%): the backtest trades at the
+  # month-end close it has just observed; a real order fills a little later.
+  execution_slippage_pct: 0.05
+  # Yahoo tickers used as stand-ins before each ETF existed: the All
+  # Ordinaries price index, iShares MSCI Australia (USD, from 1996) and three
+  # Vanguard index funds (USD): S&P 500, Europe, Pacific.
+  proxies: {aus_index: "^AORD", aus_fund: EWA, us: VFINX, europe: VEURX, pacific: VPACX}
+  backtest:
+    # First month evaluated (month-end); earlier data warms up the moving average.
+    start_month: "1986-01"
+    # Last month (null = the latest month complete in every source).
+    end_month: null
+    # First fraction of months = in-sample (selection only); the rest is held out.
+    in_sample_fraction: 0.60
+    # Variants tested in-sample: equity share (%) ... (90 and 100 added on
+    # 2026-11-28 when the tolerance rose from 20 % to 40 %, before any of
+    # their results had been computed)
+    equity_pct: [20, 30, 40, 50, 60, 70, 80, 90, 100]
+    # ... x trend filter: none, equities only, or equities and bonds.
+    trend_filter: [none, equities, all]
+    # Selection rule: the highest in-sample annual return among variants whose
+    # in-sample month-end drawdown stayed at or below this. The tolerance is
+    # 40 %; the headroom (a quarter of it, as with the earlier 20 %/15 % rule)
+    # allows for intra-month lows that month-end data misses and for a future
+    # that can be worse than the past. If none qualifies, the variant with the
+    # smallest drawdown is chosen and flagged.
+    max_drawdown_select_pct: 30
+    # Drawdown tolerance (reported against; never used for selection). Raised
+    # from 20 to 40 on 2026-11-28, after the 20 % rules' out-of-sample run.
+    drawdown_tolerance_pct: 40
+    # Rolling-window length for "did it beat cash over N years" (the horizon).
+    rolling_years: 10
+    # Before EWA (1996): All Ordinaries price index plus this dividend yield
+    # (% a year) stands in for Australian shares.
+    aus_proxy_dividend_yield_pct: 4.0
+    # Before VGS (2014): fixed blend of the US/Europe/Pacific funds (USD,
+    # converted to AUD); before the Europe/Pacific funds (1990), US only.
+    global_proxy_weights: {us: 60, europe: 25, pacific: 15}
+    # Before VAF (2012): constant-maturity government bonds rebuilt from RBA
+    # yields at these maturities (years), equally weighted (duration ~6, like VAF).
+    bond_proxy_maturities_years: [5, 10]
+    # Downloads are cached here ...
+    cache_dir: data/portfolio
+    # ... and fetched again when older than this many hours.
+    refresh_hours: 12
+  # Illustration only, for the report's "starting point today" section: an
+  # assumed premium of shares over cash (% a year, low and high). Long-run
+  # history suggests roughly 3-4; it is an assumption, not a forecast.
+  forward_equity_premium_pct: [3.0, 4.0]
+  paper:
+    # Paper ledger (units held, trades, distributions, daily values).
+    db_path: data/portfolio.sqlite
+    # Days of daily price history fetched per run (covers the moving average).
+    history_days: 500

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "carrybot"
+version = "0.1.0"
+description = "Paper-trading (simulation only) delta-neutral BTC funding-rate carry bot on live public market data"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "httpx>=0.27",
+  "certifi>=2024.2.2",
+  "websockets>=15.0",
+  "pydantic>=2.6",
+  "PyYAML>=6.0",
+  "sortedcontainers>=2.4",
+  "rich>=13.0",
+  "numpy>=1.26",
+  "xlrd>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+carrybot = "carrybot.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
