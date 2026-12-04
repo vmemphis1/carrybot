@@ -1081,3 +1081,7 @@ patterns.
     2026 URL change is confirmed against an up-to-date client library, and both are
     tested with documented payloads.
 - **Run `carrybot doctor` on your machine before the first live run.**
+
+## Licence
+
+[MIT](LICENSE)
